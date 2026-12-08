@@ -47,6 +47,8 @@ pub struct LogActivity {
     pub ride_ons_given: i64,
     pub xp_by_source: BTreeMap<String, i64>,
     pub game_version: Option<String>,
+    /// Zwift's hash id of the bike frame ridden most during the activity
+    pub bike_id: Option<i64>,
 }
 
 static GAME_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Game Version: (\S+)").unwrap());
@@ -63,6 +65,17 @@ static EVENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\[Group Events\] Registration success for group "([^"]+)""#).unwrap());
 static BONUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[ECONOMY\] Last Ride Bonus XP: (\d+)").unwrap());
 static KV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z][A-Za-z ]*?)\s*:\s?(.*)$").unwrap());
+// The game saves the ridden bike's level progress every few minutes and on a bike change, so
+// counting saves per bike weighs each bike by time ridden.
+static BIKE_SAVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[Bike Levels\] Saving Progress for bike: (\d+)").unwrap());
+// The bike equipped when the game starts, and each change in the garage
+static BIKE_SET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[Garage Last Selected\] (?:.*set Bike|Bike set): (\d+)").unwrap());
+// At startup the game lists every bike you have ridden with its name
+static BIKE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[Garage Last Selected\] last equipped bike added (.+?) HashID: (\d+)").unwrap()
+});
 static TITLE_WORLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" in ([A-Z][A-Za-z ]+)$").unwrap());
 
 /// Per-activity context gathered from log lines since the activity was created.
@@ -75,12 +88,14 @@ struct Segment {
     ride_ons_received: i64,
     ride_ons_given: i64,
     xp_by_source: BTreeMap<String, i64>,
+    bike_saves: BTreeMap<i64, usize>,
 }
 
 pub fn parse_log(text: &str) -> Vec<LogActivity> {
     let lines: Vec<&str> = text.lines().collect();
     let mut game_version = None;
     let mut seg = Segment::default();
+    let mut current_bike: Option<i64> = None;
     // Keyed by start time so the last block written for an activity wins
     let mut by_start: BTreeMap<String, LogActivity> = BTreeMap::new();
 
@@ -103,6 +118,12 @@ pub fn parse_log(text: &str) -> Vec<LogActivity> {
             seg.ride_ons_received += 1;
         } else if RIDE_ON_GIVEN.is_match(line) {
             seg.ride_ons_given += 1;
+        } else if let Some(c) = BIKE_SAVE.captures(line) {
+            if let Ok(id) = c[1].parse() {
+                *seg.bike_saves.entry(id).or_default() += 1;
+            }
+        } else if let Some(c) = BIKE_SET.captures(line) {
+            current_bike = c[1].parse().ok();
         } else if let Some(c) = EVENT.captures(line) {
             seg.event_name = Some(c[1].to_string());
         } else if line.contains("[ECONOMY] Activity:") {
@@ -142,6 +163,13 @@ pub fn parse_log(text: &str) -> Vec<LogActivity> {
             act.ride_ons_given = seg.ride_ons_given;
             act.xp_by_source = seg.xp_by_source.clone();
             act.game_version = game_version.clone();
+            // Most saves wins; on a tie, or a ride too short to save, the bike equipped now
+            act.bike_id = seg
+                .bike_saves
+                .iter()
+                .max_by_key(|(id, n)| (**n, Some(**id) == current_bike))
+                .map(|(id, _)| *id)
+                .or(current_bike);
             let keep = match by_start.get(&act.start_utc) {
                 // A later block for the same ride replaces an earlier one unless it lost the earnings
                 Some(prev) => act.xp >= prev.xp || act.drops >= prev.drops,
@@ -159,6 +187,70 @@ pub fn parse_log(text: &str) -> Vec<LogActivity> {
         .into_values()
         .filter(|a| a.xp > 0 || a.drops > 0 || a.distance_m > 100.0)
         .collect()
+}
+
+/// Bike names by hash id, from the list of bikes the game prints at startup. Names are Zwift's
+/// internal ones, e.g. "SpecializedTarmacSL92026"; see `bike_display_name`.
+pub fn bike_names(text: &str) -> BTreeMap<i64, String> {
+    BIKE_NAME
+        .captures_iter(text)
+        .filter_map(|c| Some((c[2].parse().ok()?, c[1].trim().to_string())))
+        .collect()
+}
+
+/// "SpecializedTarmacSL92026" → "Specialized Tarmac SL9 2026", "CadexTri2022" → "Cadex Tri 2022".
+/// Names that already have spaces ("Venge S-Works", "Concept Z1") are kept as they are.
+pub fn bike_display_name(raw: &str) -> String {
+    if raw.contains(' ') {
+        return raw.to_string();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let year_at = (chars.len() >= 6
+        && chars[chars.len() - 4..].iter().all(|c| c.is_ascii_digit())
+        && raw[raw.len() - 4..].starts_with("20"))
+    .then(|| chars.len() - 4);
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let camel = c.is_ascii_uppercase()
+                && (prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
+            if camel || Some(i) == year_at {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    out.replace("S Works", "S-Works")
+}
+
+/// Rough bike type from its name. TT bikes are fastest on the flat but only get XP power-ups;
+/// gravel and MTB bikes are faster off road; the Concept Z1 (Tron) is good everywhere.
+pub fn bike_type(name: &str) -> &'static str {
+    static TT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(tt|tri|triathlon|speedmax|shiv|speed ?concept|p[35]x?|timemachine|trinity|plasma|bolide|ventum ?one|andean|aerocomp|ia)\b|time ?trial").unwrap()
+    });
+    static MTB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(mtb|mountain|epic|scalpel|spark|fuel|stumpjumper|supercaliber|oiz|lux|anthem|jeffsy)\b").unwrap()
+    });
+    static GRAVEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(gravel|crux|diverge|grizl|grail|topstone|aspero|checkpoint|revolt|exploro|stigmata|g-?works)\b").unwrap()
+    });
+    let spaced = bike_display_name(name);
+    if spaced.to_ascii_lowercase().contains("concept z1") || spaced.to_ascii_lowercase().contains("tron") {
+        "Tron"
+    } else if TT.is_match(&spaced) {
+        "TT"
+    } else if MTB.is_match(&spaced) {
+        "MTB"
+    } else if GRAVEL.is_match(&spaced) {
+        "Gravel"
+    } else if spaced.to_ascii_lowercase().contains("handcycle") {
+        "Handcycle"
+    } else {
+        "Road"
+    }
 }
 
 /// Zwift's world ids, for activities whose saved title doesn't name the world
@@ -344,6 +436,53 @@ Week Qualifying Ride Count        : 2
         let a = &parse_log(&text)[0];
         assert_eq!(a.world.as_deref(), Some("Watopia"));
         assert_eq!(a.kind, "Pacer group ride");
+    }
+
+    #[test]
+    fn bike_is_the_one_ridden_most() {
+        let text = SAMPLE
+            .replace(
+                "[7:55:04] Game Version",
+                "[7:55:05] [Garage Last Selected] Player Profile Update set Jersey: 1, set Bike: 3402382031\n\
+                 [7:55:06] INFO LEVEL: [Garage Last Selected] last equipped bike added CadexTri2022 HashID: 3402382031\n\
+                 [7:55:06] INFO LEVEL: [Garage Last Selected] last equipped bike added SpecializedTarmacSL92026 HashID: 3371227947\n\
+                 [7:55:04] Game Version",
+            )
+            .replace(
+                "[8:03:00] HUD",
+                "[8:01:30] [Garage Last Selected] Bike set: 3371227947\n\
+                 [8:01:31] DEBUG LEVEL: [Bike Levels] Saving Progress for bike: 3402382031\n\
+                 [8:05:00] DEBUG LEVEL: [Bike Levels] Saving Progress for bike: 3371227947\n\
+                 [8:10:00] DEBUG LEVEL: [Bike Levels] Saving Progress for bike: 3371227947\n\
+                 [8:03:00] HUD",
+            );
+        assert_eq!(parse_log(&text)[0].bike_id, Some(3371227947));
+        let names = bike_names(&text);
+        assert_eq!(names.get(&3402382031).map(String::as_str), Some("CadexTri2022"));
+        // No saves during the ride: the equipped bike
+        let short = SAMPLE.replace(
+            "[7:55:04] Game Version",
+            "[7:55:05] [Garage Last Selected] Player Profile Update set Jersey: 1, set Bike: 3402382031\n[7:55:04] Game Version",
+        );
+        assert_eq!(parse_log(&short)[0].bike_id, Some(3402382031));
+        assert_eq!(parse_log(SAMPLE)[0].bike_id, None);
+    }
+
+    #[test]
+    fn bike_names_and_types() {
+        assert_eq!(bike_display_name("SpecializedTarmacSL92026"), "Specialized Tarmac SL9 2026");
+        assert_eq!(bike_display_name("CadexTri2022"), "Cadex Tri 2022");
+        assert_eq!(bike_display_name("SWorksTarmacSL8"), "S-Works Tarmac SL8");
+        assert_eq!(bike_display_name("Venge S-Works"), "Venge S-Works");
+        assert_eq!(bike_type("CadexTri2022"), "TT");
+        assert_eq!(bike_type("Zwift TT"), "TT");
+        assert_eq!(bike_type("CanyonSpeedmaxCFSLX"), "TT");
+        assert_eq!(bike_type("SpecializedTarmacSL92026"), "Road");
+        assert_eq!(bike_type("Aeroad2024"), "Road");
+        assert_eq!(bike_type("Concept Z1"), "Tron");
+        assert_eq!(bike_type("Lux"), "MTB");
+        assert_eq!(bike_type("SpecializedCrux"), "Gravel");
+        assert_eq!(bike_type("Butterfly"), "Road");
     }
 
     #[test]

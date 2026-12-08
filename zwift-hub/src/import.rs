@@ -141,6 +141,7 @@ fn dedupe_archive(archive: &Path) -> Result<()> {
 fn import_activities(conn: &Connection, archive: &Path) -> Result<(usize, usize)> {
     let mut by_start: BTreeMap<String, LogActivity> = BTreeMap::new();
     let mut logs = 0;
+    let mut bike_names: BTreeMap<i64, String> = BTreeMap::new();
     for entry in fs::read_dir(archive)? {
         let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("txt") {
@@ -149,6 +150,7 @@ fn import_activities(conn: &Connection, archive: &Path) -> Result<(usize, usize)
         logs += 1;
         // Logs can contain stray binary bytes; lossy decoding keeps the text we need
         let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+        bike_names.extend(logparse::bike_names(&text));
         for act in logparse::parse_log(&text) {
             let keep = by_start.get(&act.start_utc).is_none_or(|prev| act.xp >= prev.xp);
             if keep {
@@ -159,15 +161,25 @@ fn import_activities(conn: &Connection, archive: &Path) -> Result<(usize, usize)
 
     conn.execute_batch("BEGIN TRANSACTION")?;
     for a in by_start.values() {
+        // A bike's name is listed only in logs from after it was first ridden, so look across all of them
+        let raw_bike = a.bike_id.and_then(|id| bike_names.get(&id));
+        let bike = a.bike_id.map(|id| match raw_bike {
+            Some(n) => logparse::bike_display_name(n),
+            None => format!("Bike {id}"),
+        });
+        let bike_type = raw_bike.map(|n| logparse::bike_type(n));
         conn.execute(
-            "INSERT OR REPLACE INTO activities VALUES (
-                CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO activities (start_utc, end_utc, sport, kind, route, title, world, world_id,
+                fit_file, distance_m, elevation_m, calories, xp, drops, start_level, end_level, start_total_xp,
+                end_total_xp, start_drops, end_drops, streak_weeks, week_ride_count, bonus_xp, event_name,
+                ride_ons_received, ride_ons_given, game_version, bike_id, bike, bike_type) VALUES (
+                CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 ts(&a.start_utc), ts(&a.end_utc), a.sport, a.kind, a.route, a.title, a.world, a.world_id,
                 a.fit_file, a.distance_m, a.elevation_m, a.calories, a.xp, a.drops, a.start_level,
                 a.end_level, a.start_total_xp, a.end_total_xp, a.start_drops, a.end_drops,
                 a.streak_weeks, a.week_ride_count, a.bonus_xp, a.event_name, a.ride_ons_received,
-                a.ride_ons_given, a.game_version
+                a.ride_ons_given, a.game_version, a.bike_id, bike, bike_type
             ],
         )?;
         conn.execute("DELETE FROM xp_sources WHERE start_utc = CAST(? AS TIMESTAMP)", params![ts(&a.start_utc)])?;
