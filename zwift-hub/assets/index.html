@@ -174,7 +174,7 @@
       <button data-range="all">All</button>
     </div>
     <select id="kind" aria-label="Ride type"><option value="">All ride types</option></select>
-    <input type="search" id="search" placeholder="Filter by route, world or title" aria-label="Filter by route, world or title">
+    <input type="search" id="search" placeholder="Filter by route, world, title or bike" aria-label="Filter by route, world, title or bike">
     <label class="muted"><input type="checkbox" id="xpOnly" checked> Only rides with XP data</label>
   </div>
 
@@ -228,9 +228,20 @@
   <!-- Routes -->
   <section data-panel="routes" class="stack" hidden>
     <div class="card">
-      <div class="card-head"><h2>By route</h2><span class="muted">Totals over time and distance, so long rides weigh more</span></div>
+      <div class="card-head"><h2>By route</h2>
+        <div class="controls"><span class="muted">Totals over time and distance, so long rides weigh more</span>
+        <label class="muted"><input type="checkbox" id="splitByBike"> Split by bike</label></div></div>
       <div class="table-wrap"><table id="routeTable"></table></div>
     </div>
+    <div class="card">
+      <div class="card-head"><h2>By bike</h2></div>
+      <div class="table-wrap"><table id="bikeTable"></table></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>By bike type</h2></div>
+      <div class="table-wrap"><table id="bikeTypeTable"></table></div>
+    </div>
+    <p class="note">The bike is the one you rode longest in each ride, from the game log. Types are guessed from the bike's name. TT bikes are faster on flat roads but only get the XP power-up. Rides with no game log show as Unknown bike.</p>
     <div class="card">
       <div class="card-head"><h2>By ride type</h2></div>
       <div class="table-wrap"><table id="kindTable"></table></div>
@@ -356,6 +367,9 @@ const state = {
   rideSort: { key: 't', dir: -1 },
   routeSort: { key: 'drops_per_hour', dir: -1 },
   kindSort: { key: 'rides', dir: -1 },
+  bikeSort: { key: 'rides', dir: -1 },
+  bikeTypeSort: { key: 'rides', dir: -1 },
+  splitByBike: store.get('splitByBike', 'false') === 'true',
   selected: null,
 };
 let rides = [], sources = [];
@@ -413,7 +427,7 @@ function filtered() {
   if (state.kind) list = list.filter(r => (r.kind || 'Unknown') === state.kind);
   if (state.xpOnly) list = list.filter(r => ok(r.xp));
   const q = state.search.trim().toLowerCase();
-  if (q) list = list.filter(r => [r.route, r.world, r.title, r.event_name].some(v => (v || '').toLowerCase().includes(q)));
+  if (q) list = list.filter(r => [r.route, r.world, r.title, r.event_name, r.bike, r.bike_type].some(v => (v || '').toLowerCase().includes(q)));
   return list;
 }
 
@@ -662,6 +676,16 @@ function sortableTable(el, columns, rows, sort, onSort, { onRow, selectedKey } =
 }
 
 const rideName = r => r.route || r.title || 'Ride';
+// Road is the default; only call out the bikes that ride differently
+const typeTag = t => t && t !== 'Road' ? `<span class="tag">${esc(t)}</span>` : '';
+const bikeName = r => r.bike || 'Unknown bike';
+/** "Tarmac SL9 ×3 · Cadex Tri ×1" for the bikes ridden in a group of rides, most used first */
+function bikeSummary(list) {
+  const n = new Map(), type = new Map();
+  list.forEach(r => { const b = bikeName(r); n.set(b, (n.get(b) || 0) + 1); type.set(b, r.bike_type); });
+  return [...n.entries()].sort((a, b) => b[1] - a[1])
+    .map(([b, c]) => esc(b) + typeTag(type.get(b)) + (n.size > 1 ? ` ×${c}` : '')).join(' · ');
+}
 const compactYear = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: '2-digit' });
 // The year only when it isn't this one
 const compactDay = t => (t.getFullYear() === new Date().getFullYear() ? shortDay : compactYear).format(t);
@@ -669,9 +693,9 @@ function renderRides(list) {
   document.getElementById('rideCount').textContent = `${list.length} ride${list.length === 1 ? '' : 's'}`;
   sortableTable(document.getElementById('rideTable'), [
     { key: 't', label: 'Date', render: r => compactDay(r.t) },
-    // World and ride type sit under the route name rather than in columns of their own
+    // World, ride type and bike sit under the route name rather than in columns of their own
     { key: 'route', label: 'Route', left: true, cls: 'name', render: r => esc(rideName(r)) +
-      `<div class="cell-sub">${esc(r.world || '')}${r.kind ? `<span class="tag">${esc(r.kind)}</span>` : ''}</div>` },
+      `<div class="cell-sub">${[r.world, r.bike].filter(Boolean).map(esc).join(' · ')}${r.kind ? `<span class="tag">${esc(r.kind)}</span>` : ''}${typeTag(r.bike_type)}</div>` },
     { key: 'km', label: 'km', group: 'Ride', fmt: fmt1 },
     { key: 'duration_s', label: 'Time', group: 'Ride', render: r => fmtHours(r.duration_s) },
     { key: 'kmh', label: 'km/h', group: 'Ride', fmt: fmt1 },
@@ -704,6 +728,7 @@ function renderRideDetail() {
     ['Energy', ok(r.wh) ? fmt0(r.wh) + ' Wh' : '–'], ['XP / Wh', fmt1(r.xp_per_wh)], ['Drops / Wh', fmt0(r.drops_per_wh)],
     ['Normalized power', ok(r.normalized_power) ? fmt0(r.normalized_power) + ' W' : '–'], ['Avg HR', ok(r.avg_hr) ? fmt0(r.avg_hr) + ' bpm' : '–'],
     ['Calories', fmt0(r.calories)], ['Level after', fmt0(r.level)], ['Streak', ok(r.streak_weeks) ? r.streak_weeks + ' weeks' : '–'],
+    ['Bike', r.bike ? esc(r.bike) + typeTag(r.bike_type) : '–'],
     ['Ride Ons received', fmt0(r.ride_ons_received)], ['Ride Ons given', fmt0(r.ride_ons_given)],
   ];
   el.innerHTML = `
@@ -760,15 +785,18 @@ function renderStrava() {
   document.getElementById('stravaAutoLabel').textContent = `Add XP and Drops to new Zwift rides on Strava (rides from the last ${s.auto_days} days)`;
 }
 
-function groupTable(id, list, keyFn, sortState, setSort, nameLabel) {
+function groupTable(id, list, keyFn, sortState, setSort, nameLabel, { nameRender, extra = [] } = {}) {
   const groups = new Map();
   list.forEach(r => { const k = keyFn(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
   const rows = [...groups.entries()].map(([name, l]) => {
     const a = aggregate(l);
-    return { name, ...a, avg_km: a.km / l.length, last: Math.max(...l.map(r => r.t)) };
+    const counts = new Map(); l.forEach(r => counts.set(bikeName(r), (counts.get(bikeName(r)) || 0) + 1));
+    const bike = [...counts.entries()].sort((x, y) => y[1] - x[1])[0][0];
+    return { name, list: l, bike, ...a, avg_km: a.km / l.length, last: Math.max(...l.map(r => r.t)) };
   });
   sortableTable(document.getElementById(id), [
-    { key: 'name', label: nameLabel, left: true, cls: 'name', render: r => esc(r.name) },
+    { key: 'name', label: nameLabel, left: true, cls: 'name', render: nameRender || (r => esc(r.name)) },
+    ...extra,
     { key: 'rides', label: 'Rides', fmt: fmt0 },
     { key: 'avg_km', label: 'Avg km', fmt: fmt1 },
     { key: 'kmh', label: 'km/h', fmt: fmt1 },
@@ -783,8 +811,19 @@ function groupTable(id, list, keyFn, sortState, setSort, nameLabel) {
 }
 
 function renderRoutes(list) {
-  groupTable('routeTable', list, r => (r.route || 'Unknown route') + (r.world ? ' · ' + r.world : ''), state.routeSort,
-    s => { state.routeSort = s; renderRoutes(filtered()); }, 'Route');
+  const routeKey = r => (r.route || 'Unknown route') + (r.world ? ' · ' + r.world : '');
+  const rerender = () => renderRoutes(filtered());
+  // Split: one row per route and bike, so the same route on a TT and a road bike sit side by side
+  groupTable('routeTable', list, state.splitByBike ? r => routeKey(r) + '\u0000' + bikeName(r) : routeKey, state.routeSort,
+    s => { state.routeSort = s; rerender(); }, 'Route', {
+      // Bikes go under the route name, not in a column, so the table fits without sideways scrolling
+      nameRender: r => esc(r.name.split('\u0000')[0]) + `<div class="cell-sub">${bikeSummary(r.list)}</div>`,
+    });
+  const typeOf = new Map(list.map(r => [bikeName(r), r.bike_type]));
+  groupTable('bikeTable', list, bikeName, state.bikeSort, s => { state.bikeSort = s; rerender(); }, 'Bike',
+    { nameRender: r => esc(r.name) + typeTag(typeOf.get(r.name)) });
+  groupTable('bikeTypeTable', list, r => r.bike_type || 'Unknown', state.bikeTypeSort,
+    s => { state.bikeTypeSort = s; rerender(); }, 'Bike type');
   groupTable('kindTable', list, r => r.kind || 'Unknown', state.kindSort,
     s => { state.kindSort = s; renderRoutes(filtered()); }, 'Ride type');
 }
@@ -975,6 +1014,8 @@ document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click
 document.querySelectorAll('#range button').forEach(b => b.addEventListener('click', () => { state.range = b.dataset.range; store.set('range', state.range); renderAll(); }));
 document.getElementById('kind').addEventListener('change', e => { state.kind = e.target.value; renderAll(); });
 document.getElementById('search').addEventListener('input', e => { state.search = e.target.value; renderAll(); });
+document.getElementById('splitByBike').checked = state.splitByBike;
+document.getElementById('splitByBike').addEventListener('change', e => { state.splitByBike = e.target.checked; store.set('splitByBike', state.splitByBike); renderRoutes(filtered()); });
 document.getElementById('xpOnly').addEventListener('change', e => { state.xpOnly = e.target.checked; renderAll(); });
 document.getElementById('importBtn').addEventListener('click', async e => {
   e.target.disabled = true; e.target.textContent = 'Importing…';

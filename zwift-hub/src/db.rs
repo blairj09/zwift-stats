@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS activities (
     event_name        VARCHAR,
     ride_ons_received INTEGER,
     ride_ons_given    INTEGER,
-    game_version      VARCHAR
+    game_version      VARCHAR,
+    bike_id           BIGINT,
+    bike              VARCHAR,
+    bike_type         VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS xp_sources (
@@ -136,6 +139,7 @@ WITH joined AS (
         coalesce(a.route, regexp_extract(l.ride_name, '^Zwift - (.*?)( in [A-Z][A-Za-z ]+)?$', 1)) AS route,
         coalesce(a.world, regexp_extract(l.ride_name, ' in ([A-Z][A-Za-z ]+)$', 1)) AS world,
         a.kind,
+        a.bike, a.bike_type,
         coalesce(a.sport, upper(f.sport))                            AS sport,
         a.event_name,
         coalesce(a.xp, l.xp)                                         AS xp,
@@ -231,6 +235,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    // Databases from before bikes were tracked
+    conn.execute_batch(
+        "ALTER TABLE activities ADD COLUMN IF NOT EXISTS bike_id BIGINT;
+         ALTER TABLE activities ADD COLUMN IF NOT EXISTS bike VARCHAR;
+         ALTER TABLE activities ADD COLUMN IF NOT EXISTS bike_type VARCHAR;",
+    )?;
     conn.execute_batch(RIDES_VIEW)?;
     // The explorer runs user-typed SQL; nothing here needs DuckDB to read or write other files
     conn.execute_batch("SET enable_external_access = false; SET lock_configuration = true;")?;
